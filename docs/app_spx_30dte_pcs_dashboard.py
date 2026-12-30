@@ -60,10 +60,6 @@ def bs_put_price_and_delta(
 
 
 def skew_to_smile_params(skew_val: float, t_years: float = 45.0 / 252.0) -> Tuple[float, float]:
-    """
-    Calibrated SKEW -> smile parameters.
-    Prevents SKEW ~150 from pushing 90-DTE -0.20 delta strikes to deep tails.
-    """
     s = float(np.clip(skew_val, 100.0, 180.0))
     tenor_damp = 1.0 / max(0.75, math.sqrt(max(t_years, 1e-4) / (30.0 / 252.0)))
     slope = np.clip((s - 100.0) * 0.00022 * tenor_damp, 0.002, 0.018)
@@ -91,11 +87,6 @@ def scaled_atm_iv_for_dte(
     target_dte: float,
     ts_damping: float = 0.35,
 ) -> float:
-    """
-    Anchor level on true SPX 30-day ATM IV (OPTION_IMPLIED_VOLATILITY),
-    and apply a damped VIX3M/VIX term-structure adjustment so steep contango
-    does not over-inflate 90-DTE ATM IV or entry credit.
-    """
     base_iv = max(float(atm_iv_30), 0.05)
     v30 = max(float(vix_pct), 1.0)
     v90 = max(float(vix3m_pct), 1.0)
@@ -273,7 +264,7 @@ if HAS_IBAPI:
 
 
 # ============================================================
-# Backtest Engine (45-DTE & 90-DTE Monday-Only Pure Hold)
+# Backtest Engine (45-DTE & 90-DTE — 4 Hold Periods)
 # ============================================================
 @dataclass
 class PCSTenorConfig:
@@ -281,6 +272,8 @@ class PCSTenorConfig:
     lookback_years: int = 6
     entry_dte_calendar: int = 45
     path_trading_days: int = 32
+    two_wk_td: int = 10
+    four_wk_td: int = 20
     short_delta: float = -0.20
     fixed_width_pts: float = 100.0
     rate: float = 0.0433
@@ -400,6 +393,8 @@ def build_longitudinal_panel(
 
     n = len(panel)
     half_step = max(1, cfg.path_trading_days // 2)
+    two_wk_step = max(1, cfg.path_trading_days - cfg.two_wk_td)
+    four_wk_step = max(1, cfg.path_trading_days - cfg.four_wk_td)
     mult = float(max(1, cfg.num_contracts))
     total_comm = cfg.commission_usd * mult
 
@@ -416,8 +411,9 @@ def build_longitudinal_panel(
     width = np.full(n, np.nan)
     credit_d0 = np.full(n, np.nan)
     pnl_end = np.full(n, np.nan)
-    pnl_half_time = np.full(n, np.nan)
-    pnl_mid_hold = np.full(n, np.nan)
+    pnl_half = np.full(n, np.nan)
+    pnl_2wk = np.full(n, np.nan)
+    pnl_4wk = np.full(n, np.nan)
     path_cols = {f"pcs_val_d{k:02d}": np.full(n, np.nan) for k in range(1, cfg.path_trading_days + 1)}
 
     t_entry = cfg.entry_dte_calendar / 252.0
@@ -441,7 +437,6 @@ def build_longitudinal_panel(
         if c0 <= 0.0:
             continue
 
-        val_half = np.nan
         for step in range(1, cfg.path_trading_days + 1):
             j = i + step
             if j >= n:
@@ -466,14 +461,15 @@ def build_longitudinal_panel(
             val_j = (psj - plj) * cfg.credit_haircut
             path_cols[f"pcs_val_d{step:02d}"][i] = val_j
 
+            pnl_j = ((c0 - val_j - cfg.slippage_pts) * 100.0) * mult - total_comm
             if step == half_step:
-                val_half = val_j
-                pnl_half_time[i] = ((c0 - val_j - cfg.slippage_pts) * 100.0) * mult - total_comm
+                pnl_half[i] = pnl_j
+            if step == two_wk_step:
+                pnl_2wk[i] = pnl_j
+            if step == four_wk_step:
+                pnl_4wk[i] = pnl_j
             if step == cfg.path_trading_days:
-                pnl_end[i] = ((c0 - val_j - cfg.slippage_pts) * 100.0) * mult - total_comm
-                if np.isfinite(val_half):
-                    c_half_net = max(0.0, val_half - cfg.slippage_pts)
-                    pnl_mid_hold[i] = ((c_half_net - val_j - cfg.slippage_pts) * 100.0) * mult - total_comm
+                pnl_end[i] = pnl_j
 
     panel["k_short_20d"] = k_short
     panel["k_long_100w"] = k_long
@@ -482,45 +478,33 @@ def build_longitudinal_panel(
     for col, arr in path_cols.items():
         panel[col] = arr
     panel["pnl_end_usd"] = pnl_end
-    panel["pnl_half_time_usd"] = pnl_half_time
-    panel["pnl_mid_hold_usd"] = pnl_mid_hold
+    panel["pnl_half_usd"] = pnl_half
+    panel["pnl_2wk_usd"] = pnl_2wk
+    panel["pnl_4wk_usd"] = pnl_4wk
     return panel
 
 
 def recompute_cached_hold_columns(panel: pd.DataFrame, cfg: PCSTenorConfig) -> pd.DataFrame:
     half_step = max(1, cfg.path_trading_days // 2)
-    half_col = f"pcs_val_d{half_step:02d}"
-    end_col = f"pcs_val_d{cfg.path_trading_days:02d}"
+    two_wk_step = max(1, cfg.path_trading_days - cfg.two_wk_td)
+    four_wk_step = max(1, cfg.path_trading_days - cfg.four_wk_td)
     mult = float(max(1, cfg.num_contracts))
     total_comm = cfg.commission_usd * mult
     hc = float(cfg.credit_haircut)
 
-    if {"pcs_entry_credit", end_col}.issubset(panel.columns):
-        c_eff = panel["pcs_entry_credit"] * hc
-        v_end = panel[end_col] * hc
-        panel["pnl_end_usd"] = ((c_eff - v_end - cfg.slippage_pts) * 100.0) * mult - total_comm
-    if {"pcs_entry_credit", half_col}.issubset(panel.columns):
-        c_eff = panel["pcs_entry_credit"] * hc
-        v_half = panel[half_col] * hc
-        panel["pnl_half_time_usd"] = ((c_eff - v_half - cfg.slippage_pts) * 100.0) * mult - total_comm
-    if {half_col, end_col}.issubset(panel.columns):
-        v_half = panel[half_col] * hc
-        v_end = panel[end_col] * hc
-        c_half_net = np.maximum(0.0, v_half - cfg.slippage_pts)
-        panel["pnl_mid_hold_usd"] = ((c_half_net - v_end - cfg.slippage_pts) * 100.0) * mult - total_comm
+    mapping = [
+        (cfg.path_trading_days, "pnl_end_usd"),
+        (half_step, "pnl_half_usd"),
+        (two_wk_step, "pnl_2wk_usd"),
+        (four_wk_step, "pnl_4wk_usd"),
+    ]
+    for step, target_col in mapping:
+        val_col = f"pcs_val_d{step:02d}"
+        if {"pcs_entry_credit", val_col}.issubset(panel.columns):
+            c_eff = panel["pcs_entry_credit"] * hc
+            v_exit = panel[val_col] * hc
+            panel[target_col] = ((c_eff - v_exit - cfg.slippage_pts) * 100.0) * mult - total_comm
     return panel
-
-
-def build_shifted_mid_entry_frame(panel_df: pd.DataFrame, half_step: int) -> pd.DataFrame:
-    half_col = f"pcs_val_d{half_step:02d}"
-    out = pd.DataFrame({
-        "date": panel_df["date"].shift(-half_step),
-        "vix_close": panel_df["vix_close"].shift(-half_step) if "vix_close" in panel_df.columns else np.nan,
-        "hyg_dd_22d": panel_df["hyg_dd_22d"].shift(-half_step) if "hyg_dd_22d" in panel_df.columns else np.nan,
-        "pcs_val_half": panel_df[half_col] if half_col in panel_df.columns else np.nan,
-        "pnl_mid_hold_usd": panel_df["pnl_mid_hold_usd"] if "pnl_mid_hold_usd" in panel_df.columns else np.nan,
-    })
-    return out.dropna(subset=["date", "pnl_mid_hold_usd"]).reset_index(drop=True)
 
 
 def compute_scenario_metrics(
@@ -529,11 +513,11 @@ def compute_scenario_metrics(
     label: str,
     starting_capital: float,
     rf_annual: float,
-    trades_per_year: float,
+    trades_per_year: float = 52.0,
 ) -> Tuple[dict, pd.DataFrame]:
     df = pd.DataFrame({"date": dates, "pnl": pnls}).dropna().sort_values("date").reset_index(drop=True)
     if df.empty:
-        return {"Scenario": label, "Trades": 0}, df
+        return {"Strategy Filter": label, "Trades": 0}, df
 
     df["cum_pnl"] = df["pnl"].cumsum()
     df["equity"] = starting_capital + df["cum_pnl"]
@@ -573,7 +557,7 @@ def compute_scenario_metrics(
     calmar = (cagr / abs(max_dd_pct)) if (np.isfinite(cagr) and max_dd_pct < 0) else np.nan
 
     metrics = {
-        "Scenario": label,
+        "Strategy Filter": label,
         "Trades": int(n_trades),
         "Win Rate %": round(win_rate, 2),
         "Mean Trade $": round(float(df["pnl"].mean()), 2),
@@ -594,7 +578,7 @@ def compute_scenario_metrics(
     return metrics, df
 
 
-def compute_yearly_kpis(curve_df: pd.DataFrame, rf_annual: float, trades_per_year: float) -> pd.DataFrame:
+def compute_yearly_kpis(curve_df: pd.DataFrame, rf_annual: float, trades_per_year: float = 52.0) -> pd.DataFrame:
     if curve_df.empty:
         return pd.DataFrame()
     work = curve_df.copy()
@@ -623,46 +607,58 @@ def compute_yearly_kpis(curve_df: pd.DataFrame, rf_annual: float, trades_per_yea
     return pd.DataFrame(rows)
 
 
-def run_monday_cadences(
-    df: pd.DataFrame,
-    mask: pd.Series,
+def build_9_strategy_filters(
+    panel: pd.DataFrame,
+    vix_threshold: float,
+    hyg_dd_threshold_pct: float,
+) -> List[Tuple[str, pd.Series]]:
+    hyg_thr = hyg_dd_threshold_pct / 100.0
+    is_mon = panel["date"].dt.dayofweek == 0
+    vix_gt = panel["vix_close"] > vix_threshold
+    vix_lt = panel["vix_close"] < vix_threshold
+    hyg_gt = panel["hyg_dd_22d"].notna() & (panel["hyg_dd_22d"] > hyg_thr)
+    hyg_lt = panel["hyg_dd_22d"].notna() & (panel["hyg_dd_22d"] <= hyg_thr)
+
+    return [
+        ("1) Every Monday (Unfiltered)", is_mon),
+        (f"2) VIX > {vix_threshold:.0f}", is_mon & vix_gt),
+        (f"3) VIX < {vix_threshold:.0f}", is_mon & vix_lt),
+        (f"4) HYG > {hyg_dd_threshold_pct:.2f}%", is_mon & hyg_gt),
+        (f"5) HYG <= {hyg_dd_threshold_pct:.2f}%", is_mon & hyg_lt),
+        (f"6) VIX > {vix_threshold:.0f} & HYG > {hyg_dd_threshold_pct:.2f}%", is_mon & vix_gt & hyg_gt),
+        (f"7) VIX > {vix_threshold:.0f} & HYG <= {hyg_dd_threshold_pct:.2f}%", is_mon & vix_gt & hyg_lt),
+        (f"8) VIX < {vix_threshold:.0f} & HYG > {hyg_dd_threshold_pct:.2f}%", is_mon & vix_lt & hyg_gt),
+        (f"9) VIX < {vix_threshold:.0f} & HYG <= {hyg_dd_threshold_pct:.2f}%", is_mon & vix_lt & hyg_lt),
+    ]
+
+
+def evaluate_tab_strategies(
+    panel: pd.DataFrame,
+    strategy_filters: List[Tuple[str, pd.Series]],
     pnl_col: str,
-    every_monday_label: str,
-    alt_monday_label: str,
     starting_capital: float,
     rf_annual: float,
 ) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]:
-    monday_idx = df.index[df["date"].dt.dayofweek == 0]
-    alt_monday_idx = monday_idx[::2]
-
-    every_monday_mask = mask.reindex(df.index).fillna(False) & df.index.isin(monday_idx)
-    alt_monday_mask = mask.reindex(df.index).fillna(False) & df.index.isin(alt_monday_idx)
-
-    scenarios = [
-        (every_monday_label, every_monday_mask, 52.0),
-        (alt_monday_label, alt_monday_mask, 26.0),
-    ]
     rows = []
     curves: Dict[str, pd.DataFrame] = {}
-    for label, s_mask, tpy in scenarios:
-        filtered = df.loc[s_mask]
+    for label, mask in strategy_filters:
+        filtered = panel.loc[mask]
         m, cdf = compute_scenario_metrics(
-            filtered["date"], filtered[pnl_col], label, starting_capital, rf_annual, tpy
+            filtered["date"], filtered[pnl_col], label, starting_capital, rf_annual, trades_per_year=52.0
         )
         rows.append(m)
         curves[label] = cdf
     return pd.DataFrame(rows), curves
 
 
-def render_slice_block(
+def render_hold_tab(
     title: str,
     df_metrics: pd.DataFrame,
     curves: Dict[str, pd.DataFrame],
     starting_capital: float,
     rf_annual: float,
-    export_scenario: str,
-    tpy_map: Dict[str, float],
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    tab_key: str,
+) -> pd.DataFrame:
     st.subheader(title)
     st.dataframe(df_metrics, use_container_width=True, hide_index=True)
 
@@ -670,19 +666,20 @@ def render_slice_block(
     for label, cdf in curves.items():
         if not cdf.empty:
             fig.add_trace(go.Scatter(x=cdf["date"], y=cdf["equity"], mode="lines", name=label))
-    fig.update_layout(title=f"Equity Curve — {title} (Start: ${starting_capital:,.0f})", yaxis_title="Portfolio Value ($)", height=400)
+    fig.update_layout(
+        title=f"Equity Curves — {title} (Start: ${starting_capital:,.0f})",
+        yaxis_title="Portfolio Value ($)",
+        height=440,
+    )
     st.plotly_chart(fig, use_container_width=True)
 
-    available_labels = [k for k, v in curves.items() if not v.empty]
-    default_idx = available_labels.index(export_scenario) if export_scenario in available_labels else 0
-    if available_labels:
-        selected = st.selectbox(f"Year-by-Year KPIs ({title})", available_labels, index=default_idx, key=f"yr_{title}")
-        yr_df = compute_yearly_kpis(curves[selected], rf_annual, tpy_map.get(selected, 52.0))
+    available = [k for k, v in curves.items() if not v.empty]
+    if available:
+        selected = st.selectbox("Year-by-Year KPIs for Strategy Filter", available, index=0, key=f"yr_{tab_key}")
+        yr_df = compute_yearly_kpis(curves[selected], rf_annual, trades_per_year=52.0)
         st.dataframe(yr_df, use_container_width=True, hide_index=True)
-
-    export_curve = curves.get(export_scenario, pd.DataFrame())
-    export_yr_df = compute_yearly_kpis(export_curve, rf_annual, tpy_map.get(export_scenario, 52.0)) if not export_curve.empty else pd.DataFrame()
-    return df_metrics, export_yr_df
+        return yr_df
+    return pd.DataFrame()
 
 
 def build_feedback_bundle(
@@ -690,7 +687,6 @@ def build_feedback_bundle(
     cfg: PCSTenorConfig,
     tabs_payload: Dict[str, pd.DataFrame],
     yearly_payload: Dict[str, pd.DataFrame],
-    export_scenario: str,
     rf_annual: float,
     starting_capital: float,
     hyg_threshold_pct: float,
@@ -705,7 +701,6 @@ def build_feedback_bundle(
             "iv_anchor": "SPX atm_iv + damped VIX3M/VIX",
             "ts_damping": float(cfg.ts_damping),
             "credit_haircut": float(cfg.credit_haircut),
-            "smile_calibrated": True,
             "rows": int(len(panel)),
             "start_date": str(panel["date"].min().date()),
             "end_date": str(panel["date"].max().date()),
@@ -715,10 +710,9 @@ def build_feedback_bundle(
             "vix_threshold": float(vix_threshold),
             "rf_annual_pct": round(float(rf_annual * 100.0), 4),
             "commission_per_pcs_usd": float(cfg.commission_usd),
-            "yearly_kpis_scenario": export_scenario,
         },
-        "regime_scenarios": {tab: df.to_dict(orient="records") for tab, df in tabs_payload.items()},
-        "yearly_kpis": {tab: df.to_dict(orient="records") for tab, df in yearly_payload.items()},
+        "hold_period_tabs": {tab: df.to_dict(orient="records") for tab, df in tabs_payload.items()},
+        "yearly_kpis_selected": {tab: df.to_dict(orient="records") for tab, df in yearly_payload.items()},
     }
     return json.dumps(summary_obj, indent=2, default=str)
 
@@ -746,8 +740,8 @@ def make_offline_demo_data(years: int = 6) -> Tuple[pd.DataFrame, pd.DataFrame, 
 # ============================================================
 # Streamlit App UI
 # ============================================================
-st.set_page_config(page_title="SPX 45 & 90 DTE PCS — Damped TS & Calibration", layout="wide")
-st.title("SPX 45 & 90 DTE PCS (Short 20Δ / Fixed 100-pt Width) — Damped Term Structure")
+st.set_page_config(page_title="SPX 45 & 90 DTE PCS — 9-Row Strategy Matrix", layout="wide")
+st.title("SPX 45 & 90 DTE PCS — 9 Strategy Filters × 4 Hold Periods")
 
 with st.sidebar:
     st.header("Portfolio & Strategy Settings")
@@ -775,7 +769,7 @@ with st.sidebar:
     slippage_pts = st.number_input("Slippage per spread (SPX pts)", min_value=0.0, max_value=5.0, value=0.25, step=0.05)
     commission_usd = st.number_input("Commission per PCS entry ($)", min_value=0.0, max_value=25.0, value=3.50, step=0.50)
 
-    st.subheader("Risk-Free Rate & Export")
+    st.subheader("Risk-Free Rate")
     use_rf_override = st.checkbox("Override IBKR IRX rate?", value=False)
     manual_rf_pct = st.number_input("Manual Risk-Free Rate (%)", min_value=0.0, max_value=10.0, value=4.33, step=0.05)
 
@@ -790,31 +784,12 @@ cfg = config_for_tenor(
     credit_haircut=float(credit_haircut),
 )
 half_step = max(1, cfg.path_trading_days // 2)
+two_wk_step = max(1, cfg.path_trading_days - cfg.two_wk_td)
+four_wk_step = max(1, cfg.path_trading_days - cfg.four_wk_td)
 end_day = cfg.path_trading_days
-
-scenario_tpy_map = {
-    f"Hold {end_day}d (every Monday)": 52.0,
-    f"Hold {end_day}d (alternate Mondays)": 26.0,
-}
-half_time_tpy_map = {
-    f"Hold half-time d{half_step} (every Monday)": 52.0,
-    f"Hold half-time d{half_step} (alternate Mondays)": 26.0,
-}
-mid_entry_tpy_map = {
-    f"Sell same PCS on d{half_step}->d{end_day} (every Monday)": 52.0,
-    f"Sell same PCS on d{half_step}->d{end_day} (alternate Mondays)": 26.0,
-}
-
-with st.sidebar:
-    export_scenario = st.selectbox(
-        "JSON Yearly KPIs Scenario",
-        list(scenario_tpy_map.keys()),
-        index=0,
-    )
 
 panel: Optional[pd.DataFrame] = None
 rf_source_label = ""
-hyg_thr = hyg_dd_threshold_pct / 100.0
 
 if data_mode == "Pull Live from IBKR (6Y)":
     if st.button("Run IBKR 6Y Pull Now"):
@@ -891,133 +866,35 @@ if panel is not None and not panel.empty:
     else:
         rf_annual = float(np.clip(manual_rf_pct / 100.0, 0.0, 0.10))
 
-    hyg_above_mask = panel["hyg_dd_22d"].notna() & (panel["hyg_dd_22d"] > hyg_thr)
-    hyg_below_mask = panel["hyg_dd_22d"].notna() & (panel["hyg_dd_22d"] <= hyg_thr)
-    vix_low_mask = panel["vix_close"] < vix_threshold
-    vix_high_mask = panel["vix_close"] >= vix_threshold
-    hyg_vix_sweet_mask = hyg_above_mask & vix_low_mask
-
-    mid_df = build_shifted_mid_entry_frame(panel, half_step=half_step)
-    mid_hyg_above_mask = mid_df["hyg_dd_22d"].notna() & (mid_df["hyg_dd_22d"] > hyg_thr)
-
     st.caption(
-        f"**Tenor:** `{cfg.dte_label}` (`{cfg.entry_dte_calendar} cal / {end_day} td`) | "
+        f"**Tenor:** `{cfg.dte_label}` (`d{end_day}` full | `d{half_step}` 50% | `d{two_wk_step}` -2w | `d{four_wk_step}` -4w) | "
         f"**Contracts:** `{cfg.num_contracts}` | "
         f"**TS Damping:** `{cfg.ts_damping:.2f}` | "
         f"**Haircut:** `{cfg.credit_haircut:.2f}x` | "
         f"**Width:** `{fixed_width_pts:.0f} pts` | "
-        f"**Commission:** `${commission_usd * cfg.num_contracts:.2f}/entry` | "
+        f"**Source:** `{rf_source_label}` | "
         f"**Span:** `{panel['date'].min().date()}` → `{panel['date'].max().date()}`"
     )
 
+    strategy_filters = build_9_strategy_filters(panel, vix_threshold, hyg_dd_threshold_pct)
+    tab_defs = [
+        (f"Held Entire Period (d{end_day})", "pnl_end_usd", f"Held Entire Period — d0 to d{end_day} ({cfg.dte_label})"),
+        (f"Held 50% of Time (d{half_step})", "pnl_half_usd", f"Held 50% of Time — d0 to d{half_step} ({cfg.dte_label})"),
+        (f"Held Until 2 Weeks to Expiry (d{two_wk_step})", "pnl_2wk_usd", f"Held Until 2 Weeks Before Expiry — d0 to d{two_wk_step} ({cfg.dte_label})"),
+        (f"Held Until 4 Weeks to Expiry (d{four_wk_step})", "pnl_4wk_usd", f"Held Until 4 Weeks Before Expiry — d0 to d{four_wk_step} ({cfg.dte_label})"),
+    ]
+
+    tabs = st.tabs([t[0] for t in tab_defs])
     all_tabs_metrics: Dict[str, pd.DataFrame] = {}
     all_tabs_yearly: Dict[str, pd.DataFrame] = {}
 
-    tab_specs = [
-        ("All Mondays (6Y)", pd.Series(True, index=panel.index), f"All Mondays — Hold {end_day}d ({cfg.dte_label})"),
-        (f"HYG > {hyg_dd_threshold_pct:.2f}% & VIX < {vix_threshold:.0f}", hyg_vix_sweet_mask, f"HYG > {hyg_dd_threshold_pct:.2f}% & VIX < {vix_threshold:.0f} — Hold {end_day}d"),
-        (f"HYG > {hyg_dd_threshold_pct:.2f}%", hyg_above_mask, f"HYG Entry > {hyg_dd_threshold_pct:.2f}% — Hold {end_day}d"),
-        (f"HYG <= {hyg_dd_threshold_pct:.2f}%", hyg_below_mask, f"HYG Entry <= {hyg_dd_threshold_pct:.2f}% — Hold {end_day}d"),
-        (f"VIX < {vix_threshold:.0f}", vix_low_mask, f"VIX < {vix_threshold:.0f} — Hold {end_day}d"),
-        (f"VIX >= {vix_threshold:.0f}", vix_high_mask, f"VIX >= {vix_threshold:.0f} — Hold {end_day}d"),
-    ]
-
-    tabs = st.tabs(
-        [t[0] for t in tab_specs]
-        + [
-            f"Half-Time Exit (d{half_step})",
-            f"Sell Same PCS on d{half_step}->d{end_day}",
-            f"Sell Same PCS on d{half_step}->d{end_day} (HYG > {hyg_dd_threshold_pct:.2f}%)",
-        ]
-    )
-
-    for tab, (tab_key, mask, heading) in zip(tabs[:-3], tab_specs):
+    for tab, (tab_key, pnl_col, heading) in zip(tabs, tab_defs):
         with tab:
-            df_m, curves = run_monday_cadences(
-                panel,
-                mask,
-                "pnl_end_usd",
-                f"Hold {end_day}d (every Monday)",
-                f"Hold {end_day}d (alternate Mondays)",
-                starting_capital,
-                rf_annual,
-            )
-            _, yr_df = render_slice_block(heading, df_m, curves, starting_capital, rf_annual, export_scenario, scenario_tpy_map)
+            df_m, curves = evaluate_tab_strategies(panel, strategy_filters, pnl_col, starting_capital, rf_annual)
+            yr_df = render_hold_tab(heading, df_m, curves, starting_capital, rf_annual, tab_key)
             all_tabs_metrics[tab_key] = df_m
             if not yr_df.empty:
                 all_tabs_yearly[tab_key] = yr_df
-
-    with tabs[-3]:
-        ht_key = f"Half-Time Exit (d{half_step})"
-        df_ht, ht_curves = run_monday_cadences(
-            panel,
-            hyg_above_mask,
-            "pnl_half_time_usd",
-            f"Hold half-time d{half_step} (every Monday)",
-            f"Hold half-time d{half_step} (alternate Mondays)",
-            starting_capital,
-            rf_annual,
-        )
-        _, ht_yr_df = render_slice_block(
-            f"Half-Time Exit (d0 -> d{half_step}) — HYG Entry > {hyg_dd_threshold_pct:.2f}%",
-            df_ht,
-            ht_curves,
-            starting_capital,
-            rf_annual,
-            f"Hold half-time d{half_step} (every Monday)",
-            half_time_tpy_map,
-        )
-        all_tabs_metrics[ht_key] = df_ht
-        if not ht_yr_df.empty:
-            all_tabs_yearly[ht_key] = ht_yr_df
-
-    with tabs[-2]:
-        mid_key = f"Sell Same PCS on d{half_step}->d{end_day}"
-        df_mid, mid_curves = run_monday_cadences(
-            mid_df,
-            pd.Series(True, index=mid_df.index),
-            "pnl_mid_hold_usd",
-            f"Sell same PCS on d{half_step}->d{end_day} (every Monday)",
-            f"Sell same PCS on d{half_step}->d{end_day} (alternate Mondays)",
-            starting_capital,
-            rf_annual,
-        )
-        _, mid_yr_df = render_slice_block(
-            f"Price Same d0 Strikes on d{half_step}, Sell on d{half_step}, Hold to d{end_day} (All Mondays)",
-            df_mid,
-            mid_curves,
-            starting_capital,
-            rf_annual,
-            f"Sell same PCS on d{half_step}->d{end_day} (every Monday)",
-            mid_entry_tpy_map,
-        )
-        all_tabs_metrics[mid_key] = df_mid
-        if not mid_yr_df.empty:
-            all_tabs_yearly[mid_key] = mid_yr_df
-
-    with tabs[-1]:
-        mid_hyg_key = f"Sell Same PCS on d{half_step}->d{end_day} (HYG > {hyg_dd_threshold_pct:.2f}%)"
-        df_mh, mh_curves = run_monday_cadences(
-            mid_df,
-            mid_hyg_above_mask,
-            "pnl_mid_hold_usd",
-            f"Sell same PCS on d{half_step}->d{end_day} (every Monday)",
-            f"Sell same PCS on d{half_step}->d{end_day} (alternate Mondays)",
-            starting_capital,
-            rf_annual,
-        )
-        _, mh_yr_df = render_slice_block(
-            f"Price Same d0 Strikes on d{half_step}, Sell on d{half_step}, Hold to d{end_day} (Actual d{half_step} HYG > {hyg_dd_threshold_pct:.2f}%)",
-            df_mh,
-            mh_curves,
-            starting_capital,
-            rf_annual,
-            f"Sell same PCS on d{half_step}->d{end_day} (every Monday)",
-            mid_entry_tpy_map,
-        )
-        all_tabs_metrics[mid_hyg_key] = df_mh
-        if not mh_yr_df.empty:
-            all_tabs_yearly[mid_hyg_key] = mh_yr_df
 
     st.divider()
     bundle_json = build_feedback_bundle(
@@ -1025,7 +902,6 @@ if panel is not None and not panel.empty:
         cfg=cfg,
         tabs_payload=all_tabs_metrics,
         yearly_payload=all_tabs_yearly,
-        export_scenario=export_scenario,
         rf_annual=rf_annual,
         starting_capital=starting_capital,
         hyg_threshold_pct=hyg_dd_threshold_pct,
@@ -1034,7 +910,7 @@ if panel is not None and not panel.empty:
     st.download_button(
         "Download LLM Feedback Bundle (JSON)",
         data=bundle_json,
-        file_name=f"spx_pcs_{cfg.entry_dte_calendar}dte_{cfg.num_contracts}x_calibrated_feedback.json",
+        file_name=f"spx_pcs_{cfg.entry_dte_calendar}dte_{cfg.num_contracts}x_9row_4tab.json",
         mime="application/json",
     )
     with st.expander("Copy-Paste Feedback Bundle"):
